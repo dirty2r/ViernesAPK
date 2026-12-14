@@ -17,7 +17,7 @@ jobs:
           gradle-version: "8.9"
       - name: Build Debug APK
         working-directory: ViernesAPK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -Pandroid.useAndroidX=true -Pandroid.nonTransitiveRClass=true --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: VIERNES-APK
