@@ -1,4 +1,4 @@
-﻿package com.viernes.app
+package com.viernes.app
 
 import android.Manifest
 import android.content.Intent
@@ -8,15 +8,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.webkit.*
-import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -28,18 +30,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var stt: SpeechRecognizer? = null
+    private var sttActive = false
 
     inner class AndroidBridge {
-        @JavascriptInterface
-        fun speak(text: String) {
-            runOnUiThread {
-                if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "v_utt")
-            }
+        @JavascriptInterface fun speak(text: String) {
+            runOnUiThread { if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "v_utt") }
         }
-        @JavascriptInterface
-        fun stopSpeak() {
-            runOnUiThread { tts?.stop() }
-        }
+        @JavascriptInterface fun stopSpeak() { runOnUiThread { tts?.stop() } }
+        @JavascriptInterface fun startListening() { runOnUiThread { sttActive = true; startNativeSTT() } }
+        @JavascriptInterface fun stopListening() { runOnUiThread { sttActive = false; stopNativeSTT() } }
+        @JavascriptInterface fun toggleBubble() { runOnUiThread { toggleOverlay("TOGGLE_BUBBLE") } }
+        @JavascriptInterface fun toggleWake() { runOnUiThread { toggleOverlay("TOGGLE_WAKE") } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,38 +64,86 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#02050c")) }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(16, 12, 16, 12); setBackgroundColor(Color.parseColor("#071020")) }
-        val btnBubble = Button(this).apply { text = "Burbuja Flotante"; textSize = 12f; setTextColor(Color.parseColor("#22d3ee")); setBackgroundColor(Color.parseColor("#0f1e36")); setOnClickListener { toggleOverlay("TOGGLE_BUBBLE") } }
-        val btnWake = Button(this).apply { text = "Modo Hey Viernes"; textSize = 12f; setTextColor(Color.parseColor("#f59e0b")); setBackgroundColor(Color.parseColor("#0f1e36")); setOnClickListener { toggleOverlay("TOGGLE_WAKE") } }
-        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(6, 0, 6, 0) }
-        bar.addView(btnBubble, lp); bar.addView(btnWake, lp)
-
         webView = WebView(this).apply {
-            settings.javaScriptEnabled = true; settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false; settings.allowFileAccess = true
-            addJavascriptInterface(AndroidBridge(), "AndroidTTS")
+            setBackgroundColor(Color.parseColor("#02050c"))
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.allowFileAccess = true
+            addJavascriptInterface(AndroidBridge(), "AndroidBridge")
             webViewClient = WebViewClient()
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) { runOnUiThread { request.grant(request.resources) } }
             }
             loadUrl("file:///android_asset/viernes.html")
         }
-
-        root.addView(bar); root.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        setContentView(root)
+        setContentView(webView)
         requestAudioPerms()
+    }
+
+    private fun startNativeSTT() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestAudioPerms(); return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, "Active los servicios de voz de Google en Ajustes", Toast.LENGTH_LONG).show()
+            return
+        }
+        stopNativeSTT()
+        stt = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(p0: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(v: Float) {
+                    val e = ((v + 2f) / 12f).coerceIn(0f, 1f)
+                    webView.post { webView.evaluateJavascript("if(window.OrbEngine) OrbEngine.pulse($e);", null) }
+                }
+                override fun onBufferReceived(p0: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onError(err: Int) {
+                    if (sttActive && err != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        webView.postDelayed({ if (sttActive) startNativeSTT() }, 450)
+                    }
+                }
+                override fun onPartialResults(b: Bundle?) {
+                    val txt = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                    val q = JSONObject.quote(txt)
+                    webView.post { webView.evaluateJavascript("if(window.SpeechInput) SpeechInput.onNativePartial($q);", null) }
+                }
+                override fun onResults(b: Bundle?) {
+                    val txt = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                    if (txt.isNotBlank()) {
+                        val q = JSONObject.quote(txt)
+                        webView.post { webView.evaluateJavascript("if(window.SpeechInput) SpeechInput.onNativeFinal($q);", null) }
+                    } else if (sttActive) {
+                        webView.postDelayed({ if (sttActive) startNativeSTT() }, 300)
+                    }
+                }
+                override fun onEvent(p0: Int, p1: Bundle?) {}
+            })
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-ES")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        try { stt?.startListening(intent) } catch (_: Exception) {}
+    }
+
+    private fun stopNativeSTT() {
+        try { stt?.destroy() } catch (_: Exception) {}
+        stt = null
     }
 
     override fun onResume() {
         super.onResume(); isAppOpen = true
         if (autoListenOnResume) {
             autoListenOnResume = false
-            webView.postDelayed({ webView.evaluateJavascript("if(typeof SpeechInput!=='undefined' && !SpeechInput.isActive()){ SpeechInput.toggle(); }", null) }, 450)
+            webView.postDelayed({ webView.evaluateJavascript("if(window.SpeechInput && !SpeechInput.isActive()){ SpeechInput.toggle(); }", null) }, 450)
         }
     }
-    override fun onPause() { super.onPause(); isAppOpen = false }
-    override fun onDestroy() { super.onDestroy(); tts?.stop(); tts?.shutdown() }
+    override fun onPause() { super.onPause(); isAppOpen = false; sttActive = false; stopNativeSTT() }
+    override fun onDestroy() { super.onDestroy(); stopNativeSTT(); tts?.stop(); tts?.shutdown() }
 
     private fun requestAudioPerms() {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -105,7 +155,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleOverlay(actionName: String) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestAudioPerms(); return }
         if (!Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Active el permiso 'Mostrar sobre otras apps'", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Active 'Mostrar sobre otras apps' para VIERNES", Toast.LENGTH_LONG).show()
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
